@@ -1,0 +1,60 @@
+# เผยแพร่หน้าเว็บขึ้น GitHub Pages ทุกครั้งที่ push เข้า main
+# ตั้งค่าครั้งแรก: Settings › Pages › Source = GitHub Actions
+#               Settings › Secrets and variables › Actions › Variables › New variable: API_URL = ลิงก์ Web App (/exec)
+name: Publish web (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "web/**", "tools/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build web page
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          python tools/build_web.py web _site/index.html
+          cp web/config.js _site/config.js
+          if [ -n "$API_URL" ]; then
+            python - <<'PY'
+          import json, os
+          url = os.environ["API_URL"].strip()
+          open("_site/config.js", "w", encoding="utf-8").write(
+              "window.APP_CONFIG = " + json.dumps({"API_URL": url}, ensure_ascii=False) + ";\n")
+          PY
+          fi
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

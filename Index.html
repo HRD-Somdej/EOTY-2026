@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <!--GITHUB_HEAD-->
+  <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>ระบบพิจารณารางวัลบุคลากรดีเด่น</h1>
+      <p>โรงพยาบาลสมเด็จพระบรมราชเทวี ณ ศรีราชา</p>
+    </div>
+    <div class="userbar hidden" id="userBar">
+      <span id="userBox"></span>
+      <button class="btn light sm" id="btnPw">เปลี่ยนรหัสผ่าน</button>
+      <button class="btn light sm" id="btnLogout">ออกจากระบบ</button>
+    </div>
+  </header>
+
+  <!-- ================= เข้าสู่ระบบ ================= -->
+  <main id="loginView" class="view">
+    <form class="card narrow" id="loginForm" autocomplete="on">
+      <h2>เข้าสู่ระบบ</h2>
+      <label>รหัสบุคลากร <input name="id" id="loginId" autocomplete="username" required></label>
+      <label>รหัสผ่าน <input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary block" type="submit">เข้าสู่ระบบ</button>
+      <p class="hint">ลืมรหัสผ่าน ติดต่อผู้ดูแลระบบเพื่อตั้งรหัสผ่านใหม่</p>
+    </form>
+  </main>
+
+  <!-- ================= เปลี่ยนรหัสผ่าน ================= -->
+  <main id="pwView" class="view hidden">
+    <form class="card narrow" id="pwForm">
+      <h2>เปลี่ยนรหัสผ่าน</h2>
+      <p class="note" id="pwNote"></p>
+      <label>รหัสผ่านเดิม <input name="old" type="password" autocomplete="current-password" required></label>
+      <label>รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร) <input name="new1" type="password" autocomplete="new-password" minlength="6" required></label>
+      <label>ยืนยันรหัสผ่านใหม่ <input name="new2" type="password" autocomplete="new-password" minlength="6" required></label>
+      <div class="actions">
+        <button type="button" class="btn ghost" id="btnPwCancel">ยกเลิก</button>
+        <button type="submit" class="btn primary">บันทึกรหัสผ่าน</button>
+      </div>
+    </form>
+  </main>
+
+  <!-- ================= ผู้ดูแล ================= -->
+  <section id="adminView" class="view hidden">
+    <nav class="tabs">
+      <button class="tab active" data-tab="list">รายชื่อผู้ถูกเสนอชื่อ</button>
+      <button class="tab" data-tab="bulk">เพิ่มข้อมูลแบบตาราง</button>
+      <button class="tab" data-tab="form">เพิ่ม/แก้ไขรายคน</button>
+      <button class="tab" data-tab="results">ผลการเลือกของกรรมการ</button>
+      <button class="tab" data-tab="users">จัดการกรรมการ</button>
+      <button class="tab" data-tab="settings">ตั้งค่า</button>
+    </nav>
+    <main>
+      <!-- รายชื่อ -->
+      <section id="tab-list" class="panel active">
+        <div class="toolbar">
+          <select id="filterYear"></select>
+          <select id="filterSub"><option value="">ทุกประเภทย่อย</option></select>
+          <input id="search" placeholder="ค้นหาชื่อ ตำแหน่ง ฝ่าย…">
+          <button class="btn ghost" id="btnPreview">ดูตัวอย่างหน้ากรรมการ</button>
+        </div>
+        <p class="note" id="listSummary"></p>
+        <div class="tablewrap"><table id="listTable"></table></div>
+      </section>
+
+      <!-- ตารางเพิ่มหลายรายการ -->
+      <section id="tab-bulk" class="panel">
+        <div class="card">
+          <h2>เพิ่มข้อมูลแบบตาราง</h2>
+          <p class="note">กรอกในตารางได้โดยตรง หรือคัดลอกจาก Excel / Google Sheets (เรียงคอลัมน์ตามตารางนี้) แล้วคลิกช่องแรกที่ต้องการวาง กด Ctrl+V
+            · วันที่ใช้ วว/ดด/ปปปป (พ.ศ. หรือ ค.ศ.) เช่น 15/01/2561 · ประเภทย่อยใส่รหัส 1.1, 1.2, 2.1–2.6
+            · ผลการประเมิน (PMS) ใส่ A, B, C หรือ D · ผลสมรรถนะกรอกตามที่ได้รับ · สมรรถนะบริหารกรอกเฉพาะประเภทที่ 1
+            · รูปภาพเพิ่มภายหลังได้ที่ปุ่ม "รูป" ในแท็บรายชื่อ</p>
+          <div class="toolbar">
+            <label class="inline">ประจำปี พ.ศ. <input id="bulkYear" class="short" inputmode="numeric"></label>
+            <span class="grow"></span>
+            <button class="btn ghost" id="btnBulkAdd">+ เพิ่ม 5 แถว</button>
+            <button class="btn ghost" id="btnBulkClear">ล้างตาราง</button>
+            <button class="btn primary" id="btnBulkSave">บันทึกทั้งหมด</button>
+          </div>
+          <div id="bulkErrors" class="errors hidden"></div>
+          <div class="tablewrap grid"><table id="bulkTable"></table></div>
+          <p class="hint" id="bulkCount"></p>
+        </div>
+      </section>
+
+      <!-- ฟอร์มรายคน -->
+      <section id="tab-form" class="panel">
+        <form id="nomForm" autocomplete="off">
+          <input type="hidden" name="id">
+          <div class="card">
+            <h2 id="formTitle">เพิ่มผู้ถูกเสนอชื่อรายคน</h2>
+            <div class="form-photo">
+              <div class="photo-frame" id="formPhoto"><span>ยังไม่มีรูป</span></div>
+              <div>
+                <button type="button" class="btn ghost sm" id="btnFormPhoto">เพิ่ม / ปรับรูปภาพ</button>
+                <button type="button" class="btn ghost sm" id="btnFormPhotoDel">ลบรูป</button>
+                <p class="hint">รูปแนวตั้ง 3:4 ปรับขนาดและตำแหน่งได้ก่อนบันทึก</p>
+              </div>
+            </div>
+            <div class="grid2">
+              <label>ประจำปี พ.ศ. <input name="fiscalYear" inputmode="numeric" pattern="25[0-9]{2}" required></label>
+              <label>ประเภทย่อย <select name="subCategoryCode" id="formSub" required></select></label>
+              <label>ชื่อ <input name="firstName" required></label>
+              <label>นามสกุล <input name="lastName" required></label>
+              <label>ตำแหน่ง <input name="position" required></label>
+              <label>ฝ่าย <input name="department" required></label>
+              <label>ครองตำแหน่งตั้งแต่วันที่ <input type="date" name="positionStartDate" required></label>
+              <label>ระยะเวลาการครองตำแหน่ง <input name="positionYearsView" readonly class="calc"></label>
+              <label>ปฏิบัติงานตั้งแต่วันที่ <input type="date" name="workStartDate" required></label>
+              <label>ระยะเวลาการปฏิบัติงาน <input name="workYearsView" readonly class="calc"></label>
+              <label>ผลการประเมิน (PMS)
+                <select name="pmsScore" id="formPms" required></select></label>
+              <label>จำนวนครั้งที่ถูกเสนอชื่อ <input type="number" name="nominationCount" min="0" step="1" value="1" required></label>
+            </div>
+          </div>
+          <div class="card">
+            <h2>ผลการประเมินสมรรถนะหลัก (Core Competency) <span class="hint">(กรอกผลตามที่ได้รับ)</span></h2>
+            <div class="grid-comp" id="coreBox"></div>
+          </div>
+          <div class="card" id="mgrCard">
+            <h2>สมรรถนะทางด้านการบริหาร (Managerial Competency) <span class="badge">เฉพาะประเภทที่ 1</span></h2>
+            <div class="grid-comp" id="mgrBox"></div>
+          </div>
+          <div class="card">
+            <label>หมายเหตุ / ผลงานเด่น <textarea name="remark" rows="3"></textarea></label>
+            <div class="actions">
+              <button type="button" class="btn ghost" id="btnReset">ล้างฟอร์ม</button>
+              <button type="submit" class="btn primary" id="btnSave">บันทึก</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ผลการเลือก -->
+      <section id="tab-results" class="panel">
+        <div class="toolbar noprint">
+          <select id="resultYear"></select>
+          <span class="grow"></span>
+          <button class="btn ghost" id="btnPrint">พิมพ์</button>
+          <button class="btn primary" id="btnExport">ส่งออกเป็นชีตสรุปผล</button>
+        </div>
+        <h2 class="printonly" id="printTitle"></h2>
+        <div class="card" id="progressBox"></div>
+        <div id="resultBox"></div>
+      </section>
+
+      <!-- จัดการผู้ใช้ -->
+      <section id="tab-users" class="panel">
+        <form class="card" id="userForm" autocomplete="off">
+          <h2 id="userFormTitle">เพิ่มกรรมการ / ผู้ดูแล</h2>
+          <input type="hidden" name="isNew" value="1">
+          <div class="grid4">
+            <label>รหัสบุคลากร <input name="id" required autocomplete="off"></label>
+            <label>ชื่อ-นามสกุล <input name="name" required></label>
+            <label>บทบาท
+              <select name="role"><option value="committee">กรรมการ</option><option value="admin">ผู้ดูแลระบบ</option></select>
+            </label>
+            <label><span id="pwLabel">รหัสผ่าน (อย่างน้อย 6 ตัว)</span> <input name="password" autocomplete="new-password"></label>
+          </div>
+          <label class="check"><input type="checkbox" name="mustChange"> ให้เปลี่ยนรหัสผ่านเมื่อเข้าสู่ระบบครั้งแรก</label>
+          <div class="actions">
+            <button type="button" class="btn ghost" id="btnUserReset">ล้างฟอร์ม</button>
+            <button type="submit" class="btn primary" id="btnUserSave">เพิ่มผู้ใช้</button>
+          </div>
+        </form>
+        <div class="tablewrap"><table id="userTable"></table></div>
+      </section>
+
+      <!-- ตั้งค่า -->
+      <section id="tab-settings" class="panel">
+        <form class="card narrow-l" id="settingsForm">
+          <h2>ตั้งค่าการพิจารณา</h2>
+          <label>ประจำปี พ.ศ. <input name="FISCAL_YEAR" inputmode="numeric" pattern="25[0-9]{2}" required></label>
+          <label>วันที่ใช้คำนวณระยะเวลาครองตำแหน่ง/ปฏิบัติงาน (ว่าง = วันนี้)
+            <input type="date" name="AS_OF_DATE"></label>
+          <label class="check"><input type="checkbox" name="VOTING_OPEN"> เปิดให้กรรมการเลือก</label>
+          <div class="actions"><button class="btn primary" type="submit">บันทึกการตั้งค่า</button></div>
+        </form>
+      </section>
+    </main>
+  </section>
+
+  <!-- ================= กรรมการ ================= -->
+  <section id="committeeView" class="view hidden">
+    <main>
+      <div class="card preview-bar hidden" id="previewBar">
+        <span><b>โหมดตัวอย่าง</b> — นี่คือสิ่งที่กรรมการเห็นตอนนี้ (ผู้ดูแลกดเลือกไม่ได้)</span>
+        <button class="btn primary sm" id="btnPreviewExit">กลับหน้าผู้ดูแล</button>
+      </div>
+      <div class="card banner">
+        <div>
+          <h2 id="cmTitle"></h2>
+          <p class="note" id="cmStatus"></p>
+        </div>
+        <label class="inline noprint">ขนาดรูป
+          <select id="photoSize"><option value="s">เล็ก</option><option value="m">กลาง</option><option value="l">ใหญ่</option></select></label>
+        <button class="btn ghost sm noprint" id="btnCmRefresh" title="โหลดรายชื่อล่าสุด">↻ รีเฟรชข้อมูล</button>
+        <div class="progress"><b id="cmProgress"></b><span>ประเภทย่อยที่เลือกแล้ว</span></div>
+      </div>
+      <div class="card">
+        <h3>1. เลือกประเภท</h3>
+        <div id="subPicker"></div>
+      </div>
+      <div id="cmList"></div>
+    </main>
+  </section>
+
+  <!-- ================= ตัวแก้ไขรูปภาพ ================= -->
+  <div id="photoModal" class="modal hidden">
+    <div class="modal-box">
+      <h2>รูปภาพบุคลากร</h2>
+      <p class="note" id="photoWho"></p>
+      <canvas id="photoCanvas" width="300" height="400"></canvas>
+      <label>ขยาย / ย่อ <input type="range" id="photoZoom" min="100" max="400" value="100"></label>
+      <p class="hint">กด "เลือกรูป…" แล้วลากรูปเพื่อจัดตำแหน่ง · เลื่อนแถบหรือหมุนล้อเมาส์เพื่อขยาย/ย่อ</p>
+      <input type="file" id="photoFile" accept="image/*" class="hidden">
+      <div class="actions">
+        <button type="button" class="btn ghost" id="photoPick">เลือกรูป…</button>
+        <button type="button" class="btn ghost" id="photoRemove">ลบรูป</button>
+        <span class="grow"></span>
+        <button type="button" class="btn ghost" id="photoCancel">ยกเลิก</button>
+        <button type="button" class="btn primary" id="photoOk">ใช้รูปนี้</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= กล่องยืนยัน / แจ้งเตือน (แทน confirm ของเบราว์เซอร์) ================= -->
+  <div id="dlgModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <div class="modal-box dlg-box">
+      <div id="dlgIcon" class="dlg-icon ask">?</div>
+      <h2 id="dlgTitle">ยืนยันการทำรายการ</h2>
+      <p id="dlgMsg"></p>
+      <dl id="dlgItems" class="hidden"></dl>
+      <div class="dlg-actions">
+        <button type="button" class="btn ghost" id="dlgCancel">ยกเลิก</button>
+        <button type="button" class="btn primary" id="dlgOk">ยืนยัน</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <div id="loading" class="hidden"><div class="spinner"></div></div>
+
+  <!--GITHUB_CONFIG-->
+  <?!= include('JavaScript'); ?>
+</body>
+</html>

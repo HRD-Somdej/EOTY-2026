@@ -1,0 +1,54 @@
+# ส่งโค้ดใน src/ ขึ้น Google Apps Script อัตโนมัติเมื่อ push เข้า main (ไม่บังคับ — ใช้เมื่อตั้ง Secrets ครบ)
+# Secrets ที่ต้องมี (Settings › Secrets and variables › Actions › Secrets):
+#   CLASPRC_JSON   เนื้อหาไฟล์ ~/.clasprc.json หลังรัน `npx @google/clasp@2.4.2 login` ในเครื่องตัวเอง
+#   SCRIPT_ID      Script ID ของโปรเจกต์ Apps Script (Project Settings › IDs)
+#   DEPLOYMENT_ID  (ไม่บังคับ) Deployment ID ของ Web App เพื่ออัปเดตลิงก์เดิมให้เป็นเวอร์ชันใหม่
+name: Deploy to Apps Script
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+      SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+      DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+    steps:
+      - name: Check secrets
+        id: check
+        run: |
+          if [ -z "$CLASPRC_JSON" ] || [ -z "$SCRIPT_ID" ]; then
+            echo "::notice::ยังไม่ได้ตั้ง CLASPRC_JSON / SCRIPT_ID — ข้ามการส่งโค้ดขึ้น Apps Script (วางโค้ดเองได้ตามคู่มือ)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          node-version: 20
+
+      - name: Install clasp
+        if: steps.check.outputs.skip != 'true'
+        run: npm install -g @google/clasp@2.4.2
+
+      - name: Write clasp credentials
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          printf '%s' "$CLASPRC_JSON" > ~/.clasprc.json
+          printf '{"scriptId":"%s","rootDir":"src"}' "$SCRIPT_ID" > .clasp.json
+
+      - name: Push code
+        if: steps.check.outputs.skip != 'true'
+        run: clasp push --force
+
+      - name: Update web app deployment
+        if: steps.check.outputs.skip != 'true' && env.DEPLOYMENT_ID != ''
+        run: clasp deploy --deploymentId "$DEPLOYMENT_ID" --description "GitHub ${GITHUB_SHA::7}"

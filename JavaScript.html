@@ -1,0 +1,870 @@
+<script>
+  // ===================== พื้นฐาน =====================
+  let TOKEN = null, APP = null, CM_SUB = null, ADMIN_READY = false;
+  const PHOTOS = {};   // แคชรูป { nomineeId: dataUrl }
+  const PMS_GRADES = ['A', 'B', 'C', 'D'];
+  const $ = s => document.querySelector(s);
+  const $$ = s => Array.from(document.querySelectorAll(s));
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const store = {
+    get() { try { return sessionStorage.getItem('bk_token'); } catch (e) { return null; } },
+    set(v) { try { v ? sessionStorage.setItem('bk_token', v) : sessionStorage.removeItem('bk_token'); } catch (e) {} }
+  };
+  const isTrue = v => v === true || String(v).toUpperCase() === 'TRUE';
+  const ROLE_TH = { admin: 'ผู้ดูแลระบบ', committee: 'กรรมการ' };
+
+  // ---------- เชื่อมต่อเซิร์ฟเวอร์ ----------
+  // เปิดผ่านลิงก์ Apps Script (/exec) → ใช้ google.script.run
+  // เปิดผ่าน GitHub Pages → ส่งคำขอไปที่ Web App ตาม API_URL ใน config.js
+  const IN_GAS = typeof google !== 'undefined' && google.script && google.script.run;
+  const API_URL = ((window.APP_CONFIG || {}).API_URL || '').trim();
+
+  /** เรียกฟังก์ชันฝั่งเซิร์ฟเวอร์ (ไม่แสดงหน้าโหลด) */
+  function rpc(fn, ...args) {
+    if (IN_GAS) {
+      return new Promise((resolve, reject) => {
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+      });
+    }
+    if (!API_URL || /ใส่|PASTE|YOUR/i.test(API_URL)) {
+      return Promise.reject(new Error('ยังไม่ได้ตั้งค่าที่อยู่ Web App (API_URL) ในไฟล์ config.js หรือในตัวแปร API_URL ของ GitHub'));
+    }
+    return fetch(API_URL, {
+      method: 'POST',
+      // ใช้ text/plain เพื่อไม่ให้เบราว์เซอร์ส่ง preflight (Apps Script ไม่รองรับ OPTIONS)
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ fn, args })
+    }).then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(t => {
+      let j;
+      try { j = JSON.parse(t); } catch (e) { throw new Error('NON_JSON'); }
+      if (!j.ok) throw new Error(j.error || 'เกิดข้อผิดพลาด');
+      return j.result;
+    });
+  }
+
+  /** เรียกเซิร์ฟเวอร์พร้อมหน้าโหลด และแสดงข้อผิดพลาดเป็นภาษาไทย */
+  function call(fn, ...args) {
+    $('#loading').classList.remove('hidden');
+    return rpc(fn, ...args).then(r => { $('#loading').classList.add('hidden'); return r; }, e => {
+      $('#loading').classList.add('hidden');
+      const msg = friendlyError(e);
+      if (msg.auth) { showAlert(msg.text, 'กรุณาเข้าสู่ระบบใหม่'); logoutLocal(); }
+      else showAlert(msg.text);
+      try { e.__shown = true; } catch (x) {}
+      throw e;
+    });
+  }
+  // ข้อผิดพลาดที่แสดงในกล่องข้อความแล้ว ไม่ต้องแจ้งซ้ำใน console
+  window.addEventListener('unhandledrejection', ev => { if (ev.reason && ev.reason.__shown) ev.preventDefault(); });
+
+  /** ซ่อมข้อความไทยที่เพี้ยน (UTF-8 ถูกอ่านเป็น Latin-1 เช่น "à¸à¸£à¸¸") และ \uXXXX */
+  function fixThai(s) {
+    s = String(s ?? '');
+    if (/\\u0e[0-7][0-9a-f]/i.test(s)) s = s.replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    if (/[àâ][\u0080-ÿ]/.test(s)) {
+      try {
+        // อักขระ Windows-1252 ช่วง 0x80–0x9F (เช่น — “ ” €) ต้องแปลงกลับเป็นไบต์เดิม
+        const CP = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+        const bytes = Uint8Array.from(Array.from(s, c => {
+          const i = CP.indexOf(c), k = c.charCodeAt(0);
+          if (i >= 0) return 0x80 + i;
+          if (k > 0xff) throw new Error('not mojibake');
+          return k;
+        }));
+        const d = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        if (/[฀-๿]/.test(d)) s = d;
+      } catch (e) { /* ไม่ใช่ข้อความเพี้ยน ใช้ตามเดิม */ }
+    }
+    return s;
+  }
+
+  /** แปลงข้อผิดพลาดจาก Google / เบราว์เซอร์ เป็นข้อความภาษาไทยที่อ่านเข้าใจ */
+  function friendlyError(e) {
+    let m = fixThai((e && e.message) || e).replace(/^(ScriptError|Exception|Error|TypeError):\s*/i, '').trim();
+    if (m.includes('AUTH:')) return { auth: true, text: m.split('AUTH:')[1].trim() };
+    const map = [
+      [/NetworkError|Failed to fetch|Load failed|network/i, 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่อีกครั้ง'],
+      [/NON_JSON|HTTP 40[13]|Authorization is required|You do not have permission|Sign in/i,
+        'เซิร์ฟเวอร์ไม่ตอบกลับตามที่คาดไว้ — ผู้ดูแลต้อง Deploy Web App ใหม่โดยตั้ง Who has access เป็น "Anyone" และตรวจลิงก์ API_URL'],
+      [/server error occurred|Internal error|HTTP 5\d\d/i, 'เซิร์ฟเวอร์ Google ขัดข้องชั่วคราว กรุณารอสักครู่แล้วลองใหม่'],
+      [/Exceeded maximum execution time|timed? ?out/i, 'ใช้เวลาประมวลผลนานเกินไป กรุณาลองใหม่อีกครั้ง'],
+      [/too many times|Rate Limit|quota/i, 'มีการใช้งานพร้อมกันมากเกินไป กรุณารอ 1 นาทีแล้วลองใหม่'],
+      [/Lock timeout|lock/i, 'มีผู้ใช้อื่นกำลังบันทึกข้อมูลอยู่ กรุณาลองใหม่อีกครั้ง'],
+      [/is not defined|is not a function|Script function not found/i, 'โค้ดในระบบไม่ครบหรือยังไม่ได้ Deploy เวอร์ชันใหม่ กรุณาแจ้งผู้ดูแลระบบ'],
+    ];
+    if (!/[฀-๿]/.test(m)) {
+      const hit = map.find(([re]) => re.test(m));
+      if (hit) return { text: hit[1] };
+      return { text: 'เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง' + (m ? ' (รายละเอียด: ' + m + ')' : '') };
+    }
+    return { text: m || 'เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง' };
+  }
+
+  function toast(msg, err) {
+    if (err) return showAlert(fixThai(msg));
+    const t = $('#toast'); t.textContent = fixThai(msg); t.className = 'show';
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.className = '', 3000);
+  }
+
+  // ---------- กล่องข้อความยืนยัน (แทน confirm/alert ของเบราว์เซอร์ ซึ่งแสดงชื่อโดเมนแปลกๆ และอาจอ่านไม่ออก) ----------
+  let DLG = null;
+  /**
+   * askConfirm({ title, message, items, ok, cancel, danger }) → Promise<true|false>
+   * items = [[หัวข้อ, ค่า], ...] แสดงเป็นตารางสรุปให้ตรวจก่อนกดยืนยัน
+   */
+  function askConfirm(o) {
+    o = typeof o === 'string' ? { message: o } : o;
+    return new Promise(resolve => {
+      if (DLG) DLG.resolve(false);
+      $('#dlgIcon').textContent = o.danger ? '⚠' : '?';
+      $('#dlgIcon').className = 'dlg-icon ' + (o.danger ? 'danger' : 'ask');
+      $('#dlgTitle').textContent = o.title || 'ยืนยันการทำรายการ';
+      $('#dlgMsg').textContent = o.message || '';
+      $('#dlgItems').innerHTML = (o.items || []).filter(r => r && r[1] !== undefined && r[1] !== '')
+        .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+      $('#dlgItems').classList.toggle('hidden', !(o.items || []).length);
+      $('#dlgOk').textContent = o.ok || 'ยืนยัน';
+      $('#dlgOk').className = 'btn ' + (o.danger ? 'danger' : 'primary');
+      $('#dlgCancel').textContent = o.cancel || 'ยกเลิก';
+      $('#dlgCancel').classList.toggle('hidden', o.cancel === false);
+      $('#dlgModal').classList.remove('hidden');
+      DLG = { resolve };
+      setTimeout(() => (o.cancel === false || !o.danger ? $('#dlgOk') : $('#dlgCancel')).focus(), 30);
+    });
+  }
+  /** แจ้งข้อความ (ปุ่มเดียว) */
+  function showAlert(message, title) {
+    return askConfirm({ title: title || 'แจ้งเตือน', message, ok: 'ตกลง', cancel: false, danger: true });
+  }
+  function closeDlg(v) {
+    if (!DLG) return;
+    const d = DLG; DLG = null; $('#dlgModal').classList.add('hidden'); d.resolve(v);
+  }
+  $('#dlgOk').addEventListener('click', () => closeDlg(true));
+  $('#dlgCancel').addEventListener('click', () => closeDlg(false));
+  $('#dlgModal').addEventListener('click', e => { if (e.target.id === 'dlgModal') closeDlg(false); });
+  document.addEventListener('keydown', e => {
+    if (!DLG) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeDlg(false); }
+  });
+  function showView(id) { $$('.view').forEach(v => v.classList.toggle('hidden', v.id !== id)); window.scrollTo(0, 0); }
+  function thDate(s) {
+    if (!s) return '';
+    const [y, m, d] = String(s).split('-').map(Number);
+    return `${d}/${m}/${y + 543}`;
+  }
+  function asOfDate() { return APP.config.AS_OF_DATE ? new Date(APP.config.AS_OF_DATE + 'T00:00:00') : new Date(); }
+  function yearsBetween(s, e) {
+    if (!s) return null;
+    const a = new Date(s + 'T00:00:00');
+    if (isNaN(a) || e < a) return { y: 0, m: 0 };
+    let y = e.getFullYear() - a.getFullYear(), m = e.getMonth() - a.getMonth();
+    if (e.getDate() < a.getDate()) m--;
+    if (m < 0) { y--; m += 12; }
+    return { y, m };
+  }
+  const fmtYM = r => r ? `${r.y} ปี ${r.m} เดือน` : '';
+  const allSubs = () => APP.categories.flatMap(c => c.subs.map(s => Object.assign({ cat: c }, s)));
+  const subOf = code => allSubs().find(s => s.code === code);
+  const fullName = n => `${n.firstName} ${n.lastName}`;
+
+  // ===================== เข้าสู่ระบบ =====================
+  $('#loginForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = e.target;
+    call('login', f.elements.id.value.trim(), f.elements.password.value).then(r => {
+      TOKEN = r.token; store.set(TOKEN); f.elements.password.value = '';
+      loadApp();
+    });
+  });
+
+  let LAST_LOAD = 0, ADMIN_APP = null;
+  function loadApp() {
+    return call('getAppData', TOKEN).then(d => {
+      APP = d; LAST_LOAD = Date.now(); ADMIN_APP = null; $('#previewBar').classList.add('hidden');
+      $('#userBar').classList.remove('hidden');
+      $('#userBox').textContent = `${d.user.name} (${ROLE_TH[d.user.role] || d.user.role})`;
+      if (d.user.mustChange) return openPw(true);
+      showRoleView();
+    });
+  }
+
+  function showRoleView() {
+    if (APP.user.role === 'admin') initAdmin(); else initCommittee();
+  }
+
+  $('#btnLogout').addEventListener('click', () => {
+    askConfirm({ title: 'ออกจากระบบ', message: 'ต้องการออกจากระบบใช่หรือไม่?', ok: 'ออกจากระบบ' }).then(ok => {
+      if (!ok) return;
+      const t = TOKEN; logoutLocal();
+      if (t) rpc('logout', t).catch(() => {});
+    });
+  });
+  function logoutLocal() {
+    TOKEN = null; APP = null; ADMIN_READY = false; store.set(null);
+    $('#userBar').classList.add('hidden');
+    showView('loginView');
+  }
+
+  // ===================== เปลี่ยนรหัสผ่าน =====================
+  $('#btnPw').addEventListener('click', () => openPw(false));
+  function openPw(forced) {
+    $('#pwForm').reset();
+    $('#pwNote').textContent = forced ? 'เข้าสู่ระบบครั้งแรก กรุณาตั้งรหัสผ่านใหม่ก่อนใช้งาน' : '';
+    $('#btnPwCancel').classList.toggle('hidden', forced);
+    showView('pwView');
+  }
+  $('#btnPwCancel').addEventListener('click', showRoleView);
+  $('#pwForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    if (f.new1.value !== f.new2.value) return toast('รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน', true);
+    askConfirm({ title: 'ยืนยันการเปลี่ยนรหัสผ่าน', message: 'ต้องการเปลี่ยนรหัสผ่านใช่หรือไม่? ครั้งต่อไปให้เข้าสู่ระบบด้วยรหัสผ่านใหม่', ok: 'ยืนยันเปลี่ยนรหัสผ่าน' })
+      .then(ok => ok && call('changePassword', TOKEN, f.old.value, f.new1.value).then(() => { toast('เปลี่ยนรหัสผ่านเรียบร้อย'); loadApp(); }));
+  });
+
+  // ===================== ผู้ดูแล =====================
+  function initAdmin() {
+    showView('adminView');
+    if (!ADMIN_READY) {
+      ADMIN_READY = true;
+      const subOpts = allSubs().map(s => `<option value="${s.code}">${s.code} ${esc(s.name)}</option>`).join('');
+      $('#filterSub').innerHTML = '<option value="">ทุกประเภทย่อย</option>' + subOpts;
+      $('#formSub').innerHTML = subOpts;
+      $('#formPms').innerHTML = '<option value="">– เลือก –</option>' + PMS_GRADES.map(g => `<option>${g}</option>`).join('');
+      $('#coreBox').innerHTML = compInputs(APP.core);
+      $('#mgrBox').innerHTML = compInputs(APP.managerial);
+      buildBulkTable();
+      resetForm();
+    }
+    $('#bulkYear').value = $('#bulkYear').value || APP.config.FISCAL_YEAR;
+    fillYearSelects(true);
+    fillSettings();
+    renderAdmin();
+  }
+
+  $$('.tab').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+  function switchTab(name) {
+    $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    $$('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  }
+
+  function yearsInData() {
+    return Array.from(new Set(APP.nominees.map(n => String(n.fiscalYear))
+      .concat(APP.votes.map(v => String(v.fiscalYear)), String(APP.config.FISCAL_YEAR))))
+      .filter(Boolean).sort().reverse();
+  }
+  function fillYearSelects(reset) {
+    const ys = yearsInData(), cur = String(APP.config.FISCAL_YEAR);
+    const pf = $('#filterYear').value, pr = $('#resultYear').value;
+    $('#filterYear').innerHTML = '<option value="">ทุกปี</option>' + ys.map(y => `<option value="${y}">ประจำปี พ.ศ. ${y}</option>`).join('');
+    $('#resultYear').innerHTML = ys.map(y => `<option value="${y}">ประจำปี พ.ศ. ${y}</option>`).join('');
+    $('#filterYear').value = reset ? cur : pf;
+    $('#resultYear').value = (!reset && ys.includes(pr)) ? pr : cur;
+  }
+  function renderAdmin() { renderList(); renderResults(); renderUsers(); }
+
+  // ---------- รายชื่อ ----------
+  ['#filterYear', '#filterSub'].forEach(s => $(s).addEventListener('change', renderList));
+  $('#search').addEventListener('input', renderList);
+  function voteCount(id) { return APP.votes.filter(v => v.nomineeId === id).length; }
+
+  function renderList() {
+    const fy = $('#filterYear').value, sub = $('#filterSub').value, q = $('#search').value.trim().toLowerCase();
+    const rows = APP.nominees.filter(n => (!fy || String(n.fiscalYear) === fy) && (!sub || n.subCategoryCode === sub) &&
+      (!q || [n.firstName, n.lastName, n.position, n.department].join(' ').toLowerCase().includes(q)))
+      .sort((a, b) => a.subCategoryCode.localeCompare(b.subCategoryCode) || a.firstName.localeCompare(b.firstName, 'th'));
+    const cy = String(APP.config.FISCAL_YEAR), shown = APP.nominees.filter(n => String(n.fiscalYear) === cy).length;
+    $('#listSummary').innerHTML = `แสดงที่หน้ากรรมการ <b>${shown} คน</b> (ประจำปี พ.ศ. ${esc(cy)})` +
+      (APP.nominees.length > shown ? ` · ปีอื่น ${APP.nominees.length - shown} คน ไม่แสดง` : '');
+    if (!rows.length) { $('#listTable').innerHTML = '<tr><td class="empty">ยังไม่มีข้อมูล — เพิ่มได้ที่แท็บ "เพิ่มข้อมูลแบบตาราง"</td></tr>'; return; }
+    $('#listTable').innerHTML = `
+      <thead><tr><th>ประจำปี</th><th>ประเภท</th><th>ชื่อ–นามสกุล</th><th>ตำแหน่ง</th><th>ฝ่าย</th>
+        <th>ครองตำแหน่ง</th><th>ปฏิบัติงาน</th><th>PMS</th><th>เสนอชื่อ (ครั้ง)</th>
+        <th>รูป</th><th>หน้ากรรมการ</th><th>กรรมการเลือก</th><th></th></tr></thead>
+      <tbody>${rows.map(n => `<tr>
+        <td>${esc(n.fiscalYear)}</td><td>${n.subCategoryCode}</td><td>${esc(fullName(n))}</td>
+        <td>${esc(n.position)}</td><td>${esc(n.department)}</td>
+        <td>${fmtYM(yearsBetween(n.positionStartDate, asOfDate()))}</td><td>${fmtYM(yearsBetween(n.workStartDate, asOfDate()))}</td>
+        <td><b>${esc(n.pmsScore)}</b></td><td class="num">${n.nominationCount}</td>
+        <td>${n.hasPhoto ? '<span class="badge ok">มีรูป</span>' : '<span class="badge off">ไม่มี</span>'}</td>
+        <td>${String(n.fiscalYear) === String(APP.config.FISCAL_YEAR) ? '<span class="badge ok">แสดงอยู่</span>' : '<span class="badge off">ปีอื่น</span>'}</td>
+        <td class="num">${voteCount(n.id)}</td>
+        <td><button class="btn ghost sm" data-edit="${n.id}">แก้ไข</button>
+            <button class="btn ghost sm" data-photo="${n.id}">รูป</button>
+            <button class="btn ghost sm" data-del="${n.id}">ลบ</button></td>
+      </tr>`).join('')}</tbody>`;
+  }
+  $('#listTable').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.edit) editNominee(b.dataset.edit);
+    if (b.dataset.photo) {
+      const n = APP.nominees.find(x => x.id === b.dataset.photo);
+      withPhoto(n).then(cur => openPhotoEditor(fullName(n), cur, data => {
+        askConfirm(data
+          ? { title: 'ยืนยันการบันทึกรูป', message: `บันทึกรูปใหม่ของ ${fullName(n)} ใช่หรือไม่?`, ok: 'ยืนยันบันทึกรูป' }
+          : { title: 'ยืนยันการลบรูป', message: `ลบรูปของ ${fullName(n)} ใช่หรือไม่?`, ok: 'ยืนยันลบรูป', danger: true })
+        .then(ok => ok && call('savePhoto', TOKEN, n.id, data || '').then(r => {
+          if (data) PHOTOS[n.id] = data; else delete PHOTOS[n.id];
+          APP.nominees = r.nominees; renderList(); toast(data ? 'บันทึกรูปแล้ว' : 'ลบรูปแล้ว');
+        }));
+      }));
+    }
+    if (b.dataset.del) {
+      const n = APP.nominees.find(x => x.id === b.dataset.del);
+      const vc = voteCount(n.id);
+      askConfirm({ title: 'ยืนยันการลบผู้ถูกเสนอชื่อ', danger: true, ok: 'ยืนยันลบ',
+        message: `ลบ ${fullName(n)} ออกจากระบบใช่หรือไม่? ลบแล้วกู้คืนไม่ได้` + (vc ? `\nการเลือกของกรรมการ ${vc} รายการที่เลือกคนนี้จะถูกลบด้วย` : ''),
+        items: [['ประจำปี พ.ศ.', n.fiscalYear], ['ประเภทย่อย', n.subCategoryCode], ['ตำแหน่ง', n.position], ['ฝ่าย', n.department]] })
+      .then(ok => ok && call('deleteNominee', TOKEN, n.id).then(r => { APP.nominees = r.nominees; APP.votes = r.votes; renderAdmin(); toast('ลบแล้ว'); }));
+    }
+  });
+
+  // ---------- ตารางเพิ่มหลายรายการ ----------
+  let COLS = [];
+  function buildBulkTable() {
+    COLS = [
+      { k: 'subCategoryCode', l: 'ประเภทย่อย', t: 'sub' },
+      { k: 'firstName', l: 'ชื่อ', c: 'w-name' }, { k: 'lastName', l: 'นามสกุล', c: 'w-name' },
+      { k: 'position', l: 'ตำแหน่ง', c: 'w-wide' }, { k: 'department', l: 'ฝ่าย', c: 'w-wide' },
+      { k: 'positionStartDate', l: 'ครองตำแหน่งตั้งแต่ (วว/ดด/ปปปป)', c: 'w-date' },
+      { k: 'workStartDate', l: 'ปฏิบัติงานตั้งแต่ (วว/ดด/ปปปป)', c: 'w-date' },
+      { k: 'pmsScore', l: 'ผลการประเมิน (PMS) A–D', up: 1 }, { k: 'nominationCount', l: 'จำนวนครั้งที่ถูกเสนอชื่อ', n: 1 }
+    ].concat(APP.core.map((c, i) => ({ k: c.key, l: `หลัก ${i + 1}. ${c.name}`, g: 'core' })),
+      APP.managerial.map((c, i) => ({ k: c.key, l: `บริหาร ${i + 1}. ${c.name}`, g: 'mgr' })),
+      [{ k: 'remark', l: 'หมายเหตุ / ผลงานเด่น', c: 'w-wide' }]);
+    $('#bulkTable').innerHTML = `<thead><tr><th>#</th>${COLS.map(c => `<th class="${c.g ? 'grp-' + c.g : ''}">${esc(c.l)}</th>`).join('')}<th></th></tr></thead><tbody></tbody>`;
+    clearBulk();
+  }
+  function bulkRowHTML() {
+    const subOpts = '<option value=""></option>' + allSubs().map(s => `<option value="${s.code}">${s.code}</option>`).join('');
+    return `<tr><td class="rowno"></td>${COLS.map((c, i) => `<td class="${c.c || ''}" data-col="${i}">${c.t === 'sub'
+      ? `<select data-k="${c.k}" title="1.1–1.2 ประเภทที่ 1, 2.1–2.6 ประเภทที่ 2">${subOpts}</select>`
+      : `<input data-k="${c.k}" ${c.n ? 'inputmode="numeric"' : ''} ${c.up ? 'class="upper" maxlength="2"' : ''}>`}</td>`).join('')}<td class="del"><button title="ลบแถว" tabindex="-1">✕</button></td></tr>`;
+  }
+  function addBulkRows(n) {
+    const tb = $('#bulkTable tbody');
+    for (let i = 0; i < n; i++) tb.insertAdjacentHTML('beforeend', bulkRowHTML());
+    renumberBulk();
+  }
+  function renumberBulk() {
+    const trs = $$('#bulkTable tbody tr');
+    trs.forEach((tr, i) => { tr.querySelector('.rowno').textContent = i + 1; toggleMgrRow(tr); });
+    const filled = trs.filter(rowHasData).length;
+    $('#bulkCount').textContent = `มีข้อมูล ${filled} แถว จากทั้งหมด ${trs.length} แถว (แถวว่างจะถูกข้าม)`;
+  }
+  function clearBulk() {
+    $('#bulkTable tbody').innerHTML = '';
+    $('#bulkErrors').classList.add('hidden');
+    addBulkRows(10);
+  }
+  function toggleMgrRow(tr) {
+    const sub = tr.querySelector('select').value;
+    const isT2 = sub.startsWith('2');
+    tr.querySelectorAll('input').forEach(inp => {
+      if (APP.managerial.some(m => m.key === inp.dataset.k)) { inp.disabled = isT2; if (isT2) inp.value = ''; }
+    });
+  }
+  const rowHasData = tr => Array.from(tr.querySelectorAll('input,select')).some(el => String(el.value).trim() !== '');
+  function normSub(v) {
+    const m = String(v).trim().match(/^([12])\s*[.\-]\s*(\d)/);
+    return m ? `${m[1]}.${m[2]}` : String(v).trim();
+  }
+  function setBulkCell(tr, col, val) {
+    const el = tr.querySelector(`td[data-col="${col}"]`).firstElementChild;
+    if (el.tagName === 'SELECT') {
+      const code = normSub(val);
+      if (code && !Array.from(el.options).some(o => o.value === code)) el.insertAdjacentHTML('beforeend', `<option value="${esc(code)}">${esc(code)} (ไม่ถูกต้อง)</option>`);
+      el.value = code;
+    } else el.value = el.classList.contains('upper') ? val.toUpperCase() : val;
+  }
+  $('#btnBulkAdd').addEventListener('click', () => addBulkRows(5));
+  $('#btnBulkClear').addEventListener('click', () => askConfirm({ title: 'ล้างตาราง', message: 'ล้างข้อมูลที่กรอกในตารางทั้งหมดใช่หรือไม่? (ข้อมูลที่บันทึกแล้วจะไม่หาย)', ok: 'ยืนยันล้างตาราง', danger: true }).then(ok => ok && clearBulk()));
+  $('#bulkTable').addEventListener('input', e => {
+    if (e.target.classList.contains('upper')) e.target.value = e.target.value.toUpperCase();
+  });
+  $('#bulkTable').addEventListener('change', e => { const tr = e.target.closest('tr'); if (tr) { toggleMgrRow(tr); renumberBulk(); } });
+  $('#bulkTable').addEventListener('click', e => {
+    if (e.target.closest('td.del button')) { e.target.closest('tr').remove(); if (!$$('#bulkTable tbody tr').length) addBulkRows(1); renumberBulk(); }
+  });
+  // วางข้อมูลหลายช่องจาก Excel / Google Sheets
+  $('#bulkTable').addEventListener('paste', e => {
+    const td = e.target.closest('td[data-col]'); if (!td) return;
+    const text = (e.clipboardData || window.clipboardData).getData('text');
+    if (!/[\t\n]/.test(text.replace(/\r?\n$/, ''))) return; // ค่าเดียว ใช้การวางปกติ
+    e.preventDefault();
+    const lines = text.replace(/\r/g, '').split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    let tr = td.closest('tr');
+    const startCol = Number(td.dataset.col);
+    lines.forEach((line, i) => {
+      if (i > 0) { tr = tr.nextElementSibling; if (!tr) { addBulkRows(1); tr = $('#bulkTable tbody').lastElementChild; } }
+      line.split('\t').forEach((v, j) => { if (startCol + j < COLS.length) setBulkCell(tr, startCol + j, v.trim()); });
+      toggleMgrRow(tr);
+    });
+    renumberBulk();
+    toast(`วางข้อมูล ${lines.length} แถว`);
+  });
+  $('#btnBulkSave').addEventListener('click', () => {
+    const fy = $('#bulkYear').value.trim();
+    if (!/^25\d{2}$/.test(fy)) return toast('กรุณากรอกประจำปี พ.ศ. 4 หลัก เช่น 2570', true);
+    const trs = $$('#bulkTable tbody tr');
+    trs.forEach(tr => tr.classList.remove('bad'));
+    const rows = [];
+    trs.forEach((tr, i) => {
+      if (!rowHasData(tr)) return;
+      const o = { _rowNo: i + 1, fiscalYear: fy };
+      tr.querySelectorAll('[data-k]').forEach(el => o[el.dataset.k] = el.value.trim());
+      rows.push(o);
+    });
+    if (!rows.length) return toast('ยังไม่มีข้อมูลในตาราง', true);
+    const bySub = {};
+    rows.forEach(o => bySub[o.subCategoryCode || '(ไม่ระบุ)'] = (bySub[o.subCategoryCode || '(ไม่ระบุ)'] || 0) + 1);
+    askConfirm({ title: 'ยืนยันการบันทึกข้อมูลจากตาราง', message: `บันทึกผู้ถูกเสนอชื่อ ${rows.length} รายการ ประจำปี พ.ศ. ${fy} ใช่หรือไม่?`,
+      items: Object.keys(bySub).sort().map(k => ['ประเภทย่อย ' + k, bySub[k] + ' คน']), ok: 'ยืนยันบันทึก' })
+    .then(ok => ok && call('saveNomineesBulk', TOKEN, rows).then(r => {
+      if (!r.ok) {
+        r.errors.forEach(er => trs[er.row - 1] && trs[er.row - 1].classList.add('bad'));
+        $('#bulkErrors').innerHTML = `<b>ยังไม่ได้บันทึก — พบข้อผิดพลาด ${r.errors.length} แถว แก้ไขแล้วกดบันทึกอีกครั้ง</b><ul>` +
+          r.errors.map(er => `<li>แถว ${er.row}: ${esc(er.message)}</li>`).join('') + '</ul>';
+        $('#bulkErrors').classList.remove('hidden');
+        return toast('พบข้อผิดพลาด ' + r.errors.length + ' แถว', true);
+      }
+      APP.nominees = r.nominees; fillYearSelects(); renderAdmin(); clearBulk();
+      toast(`บันทึกเรียบร้อย ${r.count} รายการ`);
+    }));
+  });
+
+  // ---------- ฟอร์มรายคน ----------
+  const form = $('#nomForm');
+  const F = name => form.elements.namedItem(name);
+  function compInputs(list) {
+    return list.map((c, i) => `<label>${i + 1}. ${esc(c.name)}
+      <input name="${c.key}" required></label>`).join('');
+  }
+  $('#formSub').addEventListener('change', onFormSub);
+  function onFormSub() {
+    const isT1 = F('subCategoryCode').value.startsWith('1');
+    $('#mgrCard').classList.toggle('hidden', !isT1);
+    APP.managerial.forEach(c => F(c.key).disabled = !isT1);
+    updatePreview();
+  }
+  form.addEventListener('input', updatePreview);
+  function updatePreview() {
+    if (!APP) return;
+    const asOf = asOfDate();
+    F('positionYearsView').value = fmtYM(yearsBetween(F('positionStartDate').value, asOf));
+    F('workYearsView').value = fmtYM(yearsBetween(F('workStartDate').value, asOf));
+  }
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    const data = {};
+    Array.from(form.elements).forEach(el => { if (el.name && !el.disabled) data[el.name] = el.value; });
+    if (FORM_PHOTO.changed) { if (FORM_PHOTO.data) data.photo = FORM_PHOTO.data; else data.removePhoto = true; }
+    const isEdit = !!data.id, sub = subOf(data.subCategoryCode);
+    const old = isEdit && APP.nominees.find(x => x.id === data.id);
+    const LABEL = { fiscalYear: 'ประจำปี พ.ศ.', subCategoryCode: 'ประเภทย่อย', firstName: 'ชื่อ', lastName: 'นามสกุล', position: 'ตำแหน่ง',
+      department: 'ฝ่าย', positionStartDate: 'วันที่ครองตำแหน่ง', workStartDate: 'วันที่เริ่มปฏิบัติงาน', pmsScore: 'ผลการประเมิน (PMS)',
+      nominationCount: 'จำนวนครั้งที่ถูกเสนอชื่อ', remark: 'หมายเหตุ' };
+    APP.core.concat(APP.managerial).forEach(c => LABEL[c.key] = c.name);
+    let items;
+    if (old) {
+      items = Object.keys(LABEL).filter(k => k in data && String(data[k] ?? '').trim() !== String(old[k] ?? '').trim())
+        .map(k => [LABEL[k], `${old[k] || '–'} → ${data[k] || '–'}`]);
+      if (FORM_PHOTO.changed) items.push(['รูปภาพ', FORM_PHOTO.data ? 'เปลี่ยนรูปใหม่' : 'ลบรูป']);
+      if (!items.length) items = [['การเปลี่ยนแปลง', 'ไม่มีข้อมูลที่เปลี่ยน']];
+    } else {
+      items = [['ชื่อ–นามสกุล', `${data.firstName} ${data.lastName}`], ['ประจำปี พ.ศ.', data.fiscalYear],
+        ['ประเภทย่อย', data.subCategoryCode + (sub ? ' ' + sub.name : '')], ['ตำแหน่ง', data.position], ['ฝ่าย', data.department],
+        ['ผลการประเมิน (PMS)', data.pmsScore]];
+    }
+    askConfirm({ title: isEdit ? 'ยืนยันการแก้ไขข้อมูล' : 'ยืนยันการเพิ่มข้อมูล',
+      message: isEdit ? `บันทึกการแก้ไขข้อมูลของ ${old ? fullName(old) : ''} ตามรายการด้านล่างใช่หรือไม่?` : 'เพิ่มผู้ถูกเสนอชื่อตามข้อมูลด้านล่างใช่หรือไม่?',
+      items, ok: isEdit ? 'ยืนยันบันทึกการแก้ไข' : 'ยืนยันเพิ่มข้อมูล' })
+    .then(ok => ok && call('saveNominee', TOKEN, data).then(r => {
+      if (FORM_PHOTO.changed) { if (FORM_PHOTO.data) PHOTOS[r.id] = FORM_PHOTO.data; else delete PHOTOS[r.id]; }
+      APP.nominees = r.nominees; fillYearSelects(); renderAdmin();
+      toast((data.id ? 'บันทึกการแก้ไข' : 'เพิ่มข้อมูล') + 'เรียบร้อย');
+      resetForm();
+      if (data.id) switchTab('list');
+    }));
+  });
+  $('#btnReset').addEventListener('click', resetForm);
+  let FORM_PHOTO = { data: null, changed: false };
+  function setFormPhoto(data, changed) {
+    FORM_PHOTO = { data: data || null, changed: !!changed };
+    $('#formPhoto').innerHTML = data ? `<img src="${data}" alt="">` : '<span>ยังไม่มีรูป</span>';
+  }
+  $('#btnFormPhoto').addEventListener('click', () => {
+    openPhotoEditor(`${F('firstName').value} ${F('lastName').value}`.trim() || 'ผู้ถูกเสนอชื่อ', FORM_PHOTO.data, d => setFormPhoto(d, true));
+  });
+  $('#btnFormPhotoDel').addEventListener('click', () => {
+    if (!FORM_PHOTO.data) return;
+    askConfirm({ title: 'ลบรูป', message: 'ลบรูปออกจากฟอร์มนี้ใช่หรือไม่? (รูปจะถูกลบจริงเมื่อกดบันทึก)', ok: 'ลบรูป', danger: true })
+      .then(ok => ok && setFormPhoto(null, true));
+  });
+  function resetForm() {
+    form.reset(); F('id').value = ''; F('fiscalYear').value = APP.config.FISCAL_YEAR; setFormPhoto(null, false);
+    $('#formTitle').textContent = 'เพิ่มผู้ถูกเสนอชื่อรายคน'; $('#btnSave').textContent = 'บันทึก';
+    onFormSub();
+  }
+  function editNominee(id) {
+    const n = APP.nominees.find(x => x.id === id); if (!n) return;
+    resetForm();
+    F('subCategoryCode').value = n.subCategoryCode; onFormSub();
+    ['id', 'fiscalYear', 'firstName', 'lastName', 'position', 'department', 'positionStartDate', 'workStartDate',
+      'pmsScore', 'nominationCount', 'remark'].concat(APP.core.map(c => c.key), APP.managerial.map(c => c.key))
+      .forEach(k => { if (F(k)) F(k).value = n[k] ?? ''; });
+    $('#formTitle').textContent = 'แก้ไข: ' + fullName(n); $('#btnSave').textContent = 'บันทึกการแก้ไข';
+    if (n.hasPhoto) withPhoto(n).then(d => { if (F('id').value === n.id && !FORM_PHOTO.changed) setFormPhoto(d, false); });
+    updatePreview(); switchTab('form'); window.scrollTo(0, 0);
+  }
+
+  // ---------- ผลการเลือก ----------
+  $('#resultYear').addEventListener('change', renderResults);
+  $('#btnPrint').addEventListener('click', () => window.print());
+  $('#btnExport').addEventListener('click', () => {
+    const y = $('#resultYear').value;
+    askConfirm({ title: 'ยืนยันการส่งออก', message: `สร้างชีตสรุปผลจัดอันดับ ประจำปี พ.ศ. ${y} ใน Google Sheets ใช่หรือไม่? (ชีตสรุปเดิมของปีนี้จะถูกแทนที่)`, ok: 'ยืนยันส่งออก' })
+      .then(ok => ok && call('exportRankingSheet', TOKEN, y).then(r => toast(r.message)));
+  });
+  function renderResults() {
+    const fy = $('#resultYear').value;
+    $('#printTitle').textContent = `ผลการพิจารณารางวัลบุคลากรดีเด่น ประจำปี พ.ศ. ${fy} — โรงพยาบาลสมเด็จพระบรมราชเทวี ณ ศรีราชา`;
+    const noms = APP.nominees.filter(n => String(n.fiscalYear) === fy);
+    const votes = APP.votes.filter(v => String(v.fiscalYear) === fy);
+    const subsWith = allSubs().filter(s => noms.some(n => n.subCategoryCode === s.code));
+    const committee = APP.users.filter(u => u.role === 'committee' && (u.active || votes.some(v => v.committeeId === u.id)));
+    $('#progressBox').innerHTML = `<h2>ความคืบหน้าของกรรมการ (${committee.length} คน)</h2>` + (committee.length
+      ? `<div class="tablewrap"><table><thead><tr><th>รหัสบุคลากร</th><th>ชื่อกรรมการ</th><th>เลือกแล้ว</th><th>สถานะ</th></tr></thead><tbody>
+        ${committee.map(u => {
+          const c = votes.filter(v => v.committeeId === u.id).length;
+          const done = subsWith.length && c >= subsWith.length;
+          return `<tr><td>${esc(u.id)}</td><td>${esc(u.name)}</td><td>${c} / ${subsWith.length} ประเภทย่อย</td>
+            <td><span class="badge ${done ? 'ok' : c ? '' : 'off'}">${done ? 'ครบแล้ว' : c ? 'ยังไม่ครบ' : 'ยังไม่ได้เลือก'}</span></td></tr>`;
+        }).join('')}</tbody></table></div>`
+      : '<p class="note">ยังไม่มีกรรมการ — เพิ่มได้ที่แท็บ "จัดการกรรมการ"</p>');
+    $('#resultBox').innerHTML = allSubs().map(s => {
+      const rows = noms.filter(n => n.subCategoryCode === s.code).map(n => {
+        const vs = votes.filter(v => v.nomineeId === n.id);
+        return Object.assign({ vc: vs.length, voters: vs.map(v => v.committeeName).join(', ') }, n);
+      }).sort((a, b) => b.vc - a.vc || a.firstName.localeCompare(b.firstName, 'th'));
+      const top = rows.length ? rows[0].vc : 0;
+      return `<div class="card"><h3>${s.code} ${esc(s.name)} <span class="hint">(${rows.length} คน)</span></h3>
+        ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>ลำดับ</th><th>ชื่อ–นามสกุล</th><th>ตำแหน่ง</th><th>ฝ่าย</th>
+          <th>PMS</th><th>กรรมการที่เลือก</th><th>รายชื่อกรรมการที่เลือก</th></tr></thead><tbody>
+          ${rows.map((n, i) => `<tr class="${top > 0 && n.vc === top ? 'top1' : ''}"><td>${top > 0 && n.vc === top ? '<span class="medal">★</span> ' : ''}${i + 1}</td>
+            <td>${esc(fullName(n))}</td><td>${esc(n.position)}</td><td>${esc(n.department)}</td>
+            <td>${esc(n.pmsScore)}</td><td class="num"><b>${n.vc}</b></td><td class="wrap">${esc(n.voters) || '–'}</td></tr>`).join('')}
+          </tbody></table></div>` : '<div class="empty">ยังไม่มีผู้ถูกเสนอชื่อ</div>'}</div>`;
+    }).join('');
+  }
+
+  // ---------- จัดการผู้ใช้ ----------
+  const uf = $('#userForm');
+  const UF = n => uf.elements.namedItem(n);
+  function resetUserForm() {
+    uf.reset(); UF('isNew').value = '1'; UF('id').readOnly = false;
+    $('#userFormTitle').textContent = 'เพิ่มกรรมการ / ผู้ดูแล'; $('#btnUserSave').textContent = 'เพิ่มผู้ใช้';
+    $('#pwLabel').textContent = 'รหัสผ่าน (อย่างน้อย 6 ตัว)'; UF('password').required = true;
+  }
+  $('#btnUserReset').addEventListener('click', resetUserForm);
+  uf.addEventListener('submit', e => {
+    e.preventDefault();
+    const d = { isNew: UF('isNew').value === '1', id: UF('id').value.trim(), name: UF('name').value.trim(),
+      role: UF('role').value, password: UF('password').value, mustChange: UF('mustChange').checked };
+    const old = !d.isNew && APP.users.find(x => x.id === d.id);
+    const items = [['รหัสบุคลากร', d.id], ['ชื่อ–นามสกุล', old && old.name !== d.name ? `${old.name} → ${d.name}` : d.name],
+      ['บทบาท', old && old.role !== d.role ? `${ROLE_TH[old.role]} → ${ROLE_TH[d.role]}` : ROLE_TH[d.role]],
+      ['รหัสผ่าน', d.password ? (d.isNew ? 'ตั้งตามที่กรอก' : 'ตั้งรหัสผ่านใหม่') : 'ไม่เปลี่ยน'],
+      ['บังคับเปลี่ยนรหัสผ่านเมื่อเข้าครั้งแรก', d.mustChange ? 'ใช่' : 'ไม่']];
+    askConfirm({ title: d.isNew ? 'ยืนยันการเพิ่มผู้ใช้' : 'ยืนยันการแก้ไขผู้ใช้',
+      message: d.isNew ? 'เพิ่มผู้ใช้ตามข้อมูลด้านล่างใช่หรือไม่?' : `บันทึกการแก้ไขบัญชี ${old ? old.name : d.id} ใช่หรือไม่?`,
+      items, ok: d.isNew ? 'ยืนยันเพิ่มผู้ใช้' : 'ยืนยันบันทึกการแก้ไข' })
+    .then(ok => ok && call('saveUser', TOKEN, d).then(r => {
+      APP.users = r.users; renderUsers(); renderResults();
+      toast((d.isNew ? 'เพิ่ม' : 'บันทึก') + ' ' + d.name + ' เรียบร้อย');
+      resetUserForm();
+    }));
+  });
+  function renderUsers() {
+    const us = APP.users.slice().sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name, 'th'));
+    $('#userTable').innerHTML = `<thead><tr><th>รหัสบุคลากร</th><th>ชื่อ-นามสกุล</th><th>บทบาท</th><th>สถานะ</th><th>เข้าใช้ล่าสุด</th><th></th></tr></thead>
+      <tbody>${us.map(u => `<tr><td>${esc(u.id)}</td><td>${esc(u.name)}</td><td>${ROLE_TH[u.role] || esc(u.role)}</td>
+        <td><span class="badge ${u.active ? 'ok' : 'off'}">${u.active ? 'ใช้งาน' : 'ปิดใช้งาน'}</span>
+          ${u.mustChange ? '<span class="badge">ต้องเปลี่ยนรหัสผ่าน</span>' : ''}</td>
+        <td>${esc(u.lastLogin) || '–'}</td>
+        <td><button class="btn ghost sm" data-uedit="${esc(u.id)}">แก้ไข / ตั้งรหัสผ่านใหม่</button>
+          <button class="btn ghost sm" data-utoggle="${esc(u.id)}">${u.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}</button>
+          ${u.id === APP.user.id ? '' : `<button class="btn ghost sm" data-udel="${esc(u.id)}">ลบ</button>`}</td></tr>`).join('')}</tbody>`;
+  }
+  $('#userTable').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const u = APP.users.find(x => x.id === (b.dataset.uedit || b.dataset.utoggle || b.dataset.udel)); if (!u) return;
+    if (b.dataset.uedit) {
+      resetUserForm();
+      UF('isNew').value = ''; UF('id').value = u.id; UF('id').readOnly = true; UF('name').value = u.name; UF('role').value = u.role;
+      UF('password').required = false; $('#pwLabel').textContent = 'รหัสผ่านใหม่ (เว้นว่าง = ไม่เปลี่ยน)';
+      $('#userFormTitle').textContent = 'แก้ไข: ' + u.name; $('#btnUserSave').textContent = 'บันทึกการแก้ไข';
+      uf.scrollIntoView({ behavior: 'smooth' });
+    }
+    if (b.dataset.utoggle) {
+      askConfirm({ title: u.active ? 'ยืนยันการปิดใช้งานบัญชี' : 'ยืนยันการเปิดใช้งานบัญชี', danger: u.active,
+        message: u.active ? `ปิดใช้งานบัญชี ${u.name} (${u.id}) ใช่หรือไม่? ผู้ใช้นี้จะเข้าสู่ระบบไม่ได้จนกว่าจะเปิดใหม่` : `เปิดใช้งานบัญชี ${u.name} (${u.id}) ใช่หรือไม่?`,
+        ok: u.active ? 'ยืนยันปิดใช้งาน' : 'ยืนยันเปิดใช้งาน' })
+      .then(ok => ok && call('saveUser', TOKEN, { id: u.id, name: u.name, role: u.role, active: !u.active })
+        .then(r => { APP.users = r.users; renderUsers(); toast((u.active ? 'ปิด' : 'เปิด') + 'ใช้งาน ' + u.name); }));
+    }
+    if (b.dataset.udel) {
+      askConfirm({ title: 'ยืนยันการลบบัญชี', danger: true, ok: 'ยืนยันลบบัญชี',
+        message: `ลบบัญชี ${u.name} (${u.id}) ใช่หรือไม่?\nการเลือกที่บันทึกไว้แล้วจะยังอยู่ในผลการเลือก` })
+      .then(ok => ok && call('deleteUser', TOKEN, u.id).then(r => { APP.users = r.users; renderUsers(); toast('ลบบัญชีแล้ว'); }));
+    }
+  });
+
+  // ---------- ตั้งค่า ----------
+  const sf = $('#settingsForm');
+  function fillSettings() {
+    const c = APP.config;
+    sf.elements.FISCAL_YEAR.value = c.FISCAL_YEAR;
+    sf.elements.AS_OF_DATE.value = c.AS_OF_DATE || '';
+    sf.elements.VOTING_OPEN.checked = isTrue(c.VOTING_OPEN);
+  }
+  sf.addEventListener('submit', e => {
+    e.preventDefault();
+    const s = { FISCAL_YEAR: sf.elements.FISCAL_YEAR.value.trim(), AS_OF_DATE: sf.elements.AS_OF_DATE.value, VOTING_OPEN: sf.elements.VOTING_OPEN.checked };
+    const c = APP.config, items = [];
+    if (String(c.FISCAL_YEAR) !== s.FISCAL_YEAR) items.push(['ประจำปี พ.ศ.', `${c.FISCAL_YEAR} → ${s.FISCAL_YEAR}`]);
+    if ((c.AS_OF_DATE || '') !== s.AS_OF_DATE) items.push(['วันที่ใช้นับระยะเวลา', `${c.AS_OF_DATE ? thDate(c.AS_OF_DATE) : 'วันปัจจุบัน'} → ${s.AS_OF_DATE ? thDate(s.AS_OF_DATE) : 'วันปัจจุบัน'}`]);
+    if (isTrue(c.VOTING_OPEN) !== s.VOTING_OPEN) items.push(['การเลือกของกรรมการ', s.VOTING_OPEN ? 'ปิด → เปิดให้เลือก' : 'เปิด → ปิดการเลือก']);
+    askConfirm({ title: 'ยืนยันการบันทึกการตั้งค่า', message: items.length ? 'บันทึกการเปลี่ยนแปลงต่อไปนี้ใช่หรือไม่?' : 'ไม่มีค่าที่เปลี่ยน ต้องการบันทึกซ้ำใช่หรือไม่?',
+      items, ok: 'ยืนยันบันทึก', danger: items.some(i => i[0] === 'ประจำปี พ.ศ.') })
+    .then(ok => ok && call('saveSettings', TOKEN, s).then(r => {
+      APP.config = r.config; fillSettings(); fillYearSelects(true); resetForm(); $('#bulkYear').value = r.config.FISCAL_YEAR;
+      renderAdmin(); toast('บันทึกการตั้งค่าแล้ว');
+    }));
+  });
+
+  // ===================== กรรมการ =====================
+  function initCommittee() {
+    showView('committeeView');
+    const withNoms = allSubs().filter(s => APP.nominees.some(n => n.subCategoryCode === s.code));
+    if (!CM_SUB || !withNoms.some(s => s.code === CM_SUB)) {
+      const next = withNoms.find(s => !APP.myVotes[s.code]) || withNoms[0];
+      CM_SUB = next ? next.code : null;
+    }
+    renderCommittee();
+  }
+  function renderCommittee() {
+    const open = isTrue(APP.config.VOTING_OPEN);
+    const withNoms = allSubs().filter(s => APP.nominees.some(n => n.subCategoryCode === s.code));
+    const done = withNoms.filter(s => APP.myVotes[s.code]).length;
+    $('#cmTitle').textContent = `การพิจารณารางวัลบุคลากรดีเด่น ประจำปี พ.ศ. ${APP.config.FISCAL_YEAR}`;
+    $('#cmStatus').innerHTML = open
+      ? 'เลือกได้ <b>1 คนต่อประเภทย่อย</b> · ต้องการเปลี่ยน ให้กด "เลือกคนนี้" ที่คนใหม่ได้เลย'
+      : '<span class="badge off">ปิดการเลือกแล้ว</span> ดูข้อมูลได้อย่างเดียว';
+    $('#cmProgress').textContent = `${done} / ${withNoms.length}`;
+    $('#subPicker').innerHTML = APP.categories.map(cat => `<div class="subgroup"><div>${esc(cat.name)}</div><div class="chips">
+      ${cat.subs.map(s => {
+        const cnt = APP.nominees.filter(n => n.subCategoryCode === s.code).length;
+        return `<button class="chip ${s.code === CM_SUB ? 'active' : ''} ${APP.myVotes[s.code] ? 'done' : ''}" data-sub="${s.code}" ${cnt ? '' : 'disabled'}>
+          ${s.code} ${esc(s.name)} <small>(${cnt} คน)</small></button>`;
+      }).join('')}</div></div>`).join('');
+    renderPeople();
+  }
+  $('#subPicker').addEventListener('click', e => {
+    const b = e.target.closest('[data-sub]'); if (!b || b.disabled) return;
+    CM_SUB = b.dataset.sub; renderCommittee();
+    $('#cmList').scrollIntoView({ behavior: 'smooth' });
+  });
+  function renderPeople() {
+    const s = CM_SUB && subOf(CM_SUB);
+    if (!s) {
+      $('#cmList').innerHTML = `<div class="card empty">ยังไม่มีรายชื่อผู้ถูกเสนอชื่อของประจำปี พ.ศ. ${esc(APP.config.FISCAL_YEAR)}<br>
+        <span class="hint">ถ้าผู้ดูแลเพิ่งเพิ่มรายชื่อ กด "↻ รีเฟรชข้อมูล" ด้านบน</span></div>`;
+      return;
+    }
+    const open = isTrue(APP.config.VOTING_OPEN);
+    const chosen = APP.myVotes[s.code];
+    const list = APP.nominees.filter(n => n.subCategoryCode === s.code).sort((a, b) => a.firstName.localeCompare(b.firstName, 'th'));
+    const asOf = asOfDate();
+    const comp = (title, items, n) => `<div class="comp-list"><div class="head"><span>${title}</span><span>ผลที่ได้</span></div>
+      ${items.map((c, i) => `<div><span>${i + 1}. ${esc(c.name)}</span><b>${esc(n[c.key]) || '–'}</b></div>`).join('')}</div>`;
+    $('#cmList').innerHTML = `<div class="card"><h3>2. ข้อมูลผู้ถูกเสนอชื่อ — ${s.code} ${esc(s.name)}</h3>
+      <p class="note">${list.length} คน · ${chosen ? 'คุณเลือกแล้ว: <b>' + esc(fullName(list.find(n => n.id === chosen) || { firstName: '', lastName: '' })) + '</b>' : 'ยังไม่ได้เลือกในประเภทนี้'}</p>
+      <div class="people">${list.map(n => {
+        const isMe = n.id === chosen;
+        return `<article class="person ${isMe ? 'chosen' : ''}">
+          <div class="person-head">
+            <div class="photo-frame" data-photo-of="${n.id}">${PHOTOS[n.id] ? `<img src="${PHOTOS[n.id]}" alt="">` : esc((n.firstName || '?').charAt(0))}</div>
+            <div><h4>${esc(fullName(n))}</h4><div class="sub">${esc(n.position)} · ${esc(n.department)}</div></div>
+          </div>
+          <dl class="facts">
+            <dt>ระยะเวลาครองตำแหน่ง</dt><dd>${fmtYM(yearsBetween(n.positionStartDate, asOf))} <span class="hint">(ตั้งแต่ ${thDate(n.positionStartDate)})</span></dd>
+            <dt>ระยะเวลาปฏิบัติงาน</dt><dd>${fmtYM(yearsBetween(n.workStartDate, asOf))} <span class="hint">(ตั้งแต่ ${thDate(n.workStartDate)})</span></dd>
+            <dt>ผลการประเมิน (PMS)</dt><dd>${esc(n.pmsScore)}</dd>
+            <dt>จำนวนครั้งที่ถูกเสนอชื่อ</dt><dd>${esc(n.nominationCount)} ครั้ง</dd>
+          </dl>
+          ${comp('สมรรถนะหลัก (Core Competency)', APP.core, n)}
+          ${s.cat.hasManagerial ? comp('สมรรถนะทางด้านการบริหาร (Managerial Competency)', APP.managerial, n) : ''}
+          ${n.remark ? `<div class="remark">${esc(n.remark)}</div>` : ''}
+          <div class="pick">${isMe
+            ? `<button class="btn ok block" disabled>✓ เลือกคนนี้แล้ว</button>
+               ${open ? `<button class="btn ghost sm block" data-unvote="${s.code}">ยกเลิกการเลือก</button>` : ''}`
+            : `<button class="btn primary block" data-vote="${n.id}" ${open ? '' : 'disabled'}>เลือกคนนี้</button>`}</div>
+        </article>`;
+      }).join('')}</div></div>`;
+    loadPhotos(list.filter(n => n.hasPhoto && !PHOTOS[n.id]).map(n => n.id));
+  }
+  // ขนาดรูปในหน้ากรรมการ (จำไว้ในเบราว์เซอร์นี้)
+  function applyPhotoSize(v) {
+    $('#cmList').classList.remove('size-s', 'size-m', 'size-l'); $('#cmList').classList.add('size-' + v);
+    $('#photoSize').value = v; try { localStorage.setItem('bk_photo_size', v); } catch (e) {}
+  }
+  $('#photoSize').addEventListener('change', e => applyPhotoSize(e.target.value));
+  applyPhotoSize((() => { try { return localStorage.getItem('bk_photo_size') || 'm'; } catch (e) { return 'm'; } })());
+
+  // ===================== รูปภาพ =====================
+  /** โหลดรูปเงียบๆ (ไม่ขึ้นหน้าโหลด) แล้วเติมลงกรอบที่มี data-photo-of */
+  function loadPhotos(ids) {
+    if (!ids.length || !TOKEN) return;
+    rpc('getPhotos', TOKEN, ids).then(map => {
+      Object.assign(PHOTOS, map);
+      Object.keys(map).forEach(id => $$(`[data-photo-of="${id}"]`).forEach(el => el.innerHTML = `<img src="${map[id]}" alt="">`));
+    }).catch(() => { /* โหลดรูปไม่ได้ ไม่ต้องแจ้ง แสดงอักษรแรกแทน */ });
+  }
+  function withPhoto(n) {
+    if (!n.hasPhoto || PHOTOS[n.id]) return Promise.resolve(PHOTOS[n.id] || null);
+    return call('getPhotos', TOKEN, [n.id]).then(m => { Object.assign(PHOTOS, m); return m[n.id] || null; });
+  }
+
+  const PE = { img: null, zoom: 1, x: 0, y: 0, cb: null, drag: null };
+  const pc = $('#photoCanvas'), pctx = pc.getContext('2d');
+  function openPhotoEditor(who, current, cb) {
+    PE.cb = cb; PE.img = null; $('#photoWho').textContent = who;
+    $('#photoModal').classList.remove('hidden');
+    if (current) setEditorImage(current); else drawPhoto();
+  }
+  function closePhotoEditor() { $('#photoModal').classList.add('hidden'); PE.cb = null; $('#photoFile').value = ''; }
+  function setEditorImage(src) {
+    const im = new Image();
+    im.onload = () => { PE.img = im; PE.zoom = 1; PE.x = PE.y = 0; $('#photoZoom').value = 100; drawPhoto(); };
+    im.onerror = () => toast('เปิดไฟล์รูปนี้ไม่ได้ กรุณาใช้ไฟล์ JPG หรือ PNG', true);
+    im.src = src;
+  }
+  function drawPhoto(target) {
+    const c = target || pc, ctx = c.getContext('2d');
+    ctx.fillStyle = '#f3f4f6'; ctx.fillRect(0, 0, c.width, c.height);
+    if (!PE.img) {
+      ctx.fillStyle = '#9ca3af'; ctx.font = '18px Sarabun, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('กด "เลือกรูป…"', c.width / 2, c.height / 2); return;
+    }
+    const k = c.width / pc.width; // สัดส่วนเมื่อวาดลงผืนผ้าใบขนาดอื่น
+    const s = Math.max(pc.width / PE.img.width, pc.height / PE.img.height) * PE.zoom;
+    const w = PE.img.width * s, h = PE.img.height * s;
+    PE.x = Math.max(-(w - pc.width) / 2, Math.min((w - pc.width) / 2, PE.x));
+    PE.y = Math.max(-(h - pc.height) / 2, Math.min((h - pc.height) / 2, PE.y));
+    ctx.drawImage(PE.img, ((pc.width - w) / 2 + PE.x) * k, ((pc.height - h) / 2 + PE.y) * k, w * k, h * k);
+  }
+  /** ส่งออก JPEG ให้เล็กพอเก็บใน 1 เซลล์ของ Google Sheets (< 45,000 ตัวอักษร) */
+  function exportPhoto() {
+    for (const width of [300, 240, 180]) {
+      const c = document.createElement('canvas'); c.width = width; c.height = width * 4 / 3;
+      drawPhoto(c);
+      for (let q = 0.85; q >= 0.4; q -= 0.1) {
+        const d = c.toDataURL('image/jpeg', q);
+        if (d.length < 45000) return d;
+      }
+    }
+    return null;
+  }
+  $('#photoPick').addEventListener('click', () => $('#photoFile').click());
+  $('#photoFile').addEventListener('change', e => {
+    const f = e.target.files[0]; if (!f) return;
+    if (!/^image\//.test(f.type)) return toast('กรุณาเลือกไฟล์รูปภาพ', true);
+    const r = new FileReader(); r.onload = () => setEditorImage(r.result); r.readAsDataURL(f);
+  });
+  $('#photoZoom').addEventListener('input', e => { PE.zoom = e.target.value / 100; drawPhoto(); });
+  pc.addEventListener('wheel', e => {
+    if (!PE.img) return; e.preventDefault();
+    PE.zoom = Math.max(1, Math.min(4, PE.zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08)));
+    $('#photoZoom').value = Math.round(PE.zoom * 100); drawPhoto();
+  }, { passive: false });
+  pc.addEventListener('pointerdown', e => { if (!PE.img) return; PE.drag = { x: e.clientX, y: e.clientY }; pc.setPointerCapture && pc.setPointerCapture(e.pointerId); });
+  pc.addEventListener('pointermove', e => {
+    if (!PE.drag) return;
+    const k = pc.width / pc.getBoundingClientRect().width || 1;
+    PE.x += (e.clientX - PE.drag.x) * k; PE.y += (e.clientY - PE.drag.y) * k;
+    PE.drag = { x: e.clientX, y: e.clientY }; drawPhoto();
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => pc.addEventListener(ev, () => PE.drag = null));
+  $('#photoCancel').addEventListener('click', closePhotoEditor);
+  $('#photoRemove').addEventListener('click', () => {
+    const cb = PE.cb; closePhotoEditor(); cb && cb(null);
+  });
+  $('#photoOk').addEventListener('click', () => {
+    if (!PE.img) return toast('ยังไม่ได้เลือกรูป', true);
+    const d = exportPhoto();
+    if (!d) return toast('รูปนี้ใหญ่เกินไป ลองขยายให้ใกล้ขึ้นหรือใช้รูปอื่น', true);
+    const cb = PE.cb; closePhotoEditor(); cb && cb(d);
+  });
+
+  $('#cmList').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.vote) {
+      const n = APP.nominees.find(x => x.id === b.dataset.vote);
+      const prev = APP.myVotes[CM_SUB] && APP.nominees.find(x => x.id === APP.myVotes[CM_SUB]);
+      const sub = subOf(CM_SUB), code = CM_SUB;
+      askConfirm(prev
+        ? { title: 'ยืนยันการเปลี่ยนการเลือก', message: `เปลี่ยนการเลือกในประเภท ${code} ${sub ? sub.name : ''} ใช่หรือไม่?`,
+            items: [['เดิม', fullName(prev)], ['ใหม่', fullName(n)]], ok: 'ยืนยันเปลี่ยน' }
+        : { title: 'ยืนยันการเลือก', message: `เลือกบุคคลนี้ในประเภท ${code} ${sub ? sub.name : ''} ใช่หรือไม่?`,
+            items: [['ชื่อ–นามสกุล', fullName(n)], ['ตำแหน่ง', n.position], ['ฝ่าย', n.department]], ok: 'ยืนยันเลือกคนนี้' })
+      .then(ok => ok && call('vote', TOKEN, code, n.id).then(r => {
+        APP.myVotes = r.myVotes; renderCommittee();
+        toast(`เลือก ${fullName(n)} แล้ว`);
+      }));
+    }
+    if (b.dataset.unvote) {
+      const code = b.dataset.unvote, cur = APP.nominees.find(x => x.id === APP.myVotes[code]);
+      askConfirm({ title: 'ยืนยันการยกเลิกการเลือก', danger: true, ok: 'ยืนยันยกเลิกการเลือก',
+        message: `ยกเลิกการเลือก${cur ? ' ' + fullName(cur) : ''} ในประเภท ${code} ใช่หรือไม่?` })
+      .then(ok => ok && call('unvote', TOKEN, code).then(r => { APP.myVotes = r.myVotes; renderCommittee(); toast('ยกเลิกการเลือกแล้ว'); }));
+    }
+  });
+
+  // ---------- รีเฟรชข้อมูลหน้ากรรมการ ----------
+  $('#btnCmRefresh').addEventListener('click', () => {
+    if (ADMIN_APP) { openPreview(); return toast('โหลดตัวอย่างใหม่แล้ว'); }
+    loadApp().then(() => toast('อัปเดตรายชื่อล่าสุดแล้ว'));
+  });
+  // กลับมาที่แท็บนี้หลังไปทำอย่างอื่นเกิน 1 นาที → โหลดรายชื่อล่าสุดให้เอง
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && TOKEN && APP && APP.user.role === 'committee' && !ADMIN_APP &&
+        Date.now() - LAST_LOAD > 60000) loadApp();
+  });
+
+  // ---------- ผู้ดูแล: ดูตัวอย่างหน้ากรรมการ ----------
+  $('#btnPreview').addEventListener('click', openPreview);
+  function openPreview() {
+    const base = ADMIN_APP || APP, fy = String(base.config.FISCAL_YEAR);
+    ADMIN_APP = base;
+    APP = Object.assign({}, base, {
+      config: Object.assign({}, base.config, { VOTING_OPEN: 'FALSE' }),
+      nominees: base.nominees.filter(n => String(n.fiscalYear) === fy), myVotes: {}
+    });
+    $('#previewBar').classList.remove('hidden');
+    initCommittee();
+  }
+  $('#btnPreviewExit').addEventListener('click', () => {
+    APP = ADMIN_APP; ADMIN_APP = null; $('#previewBar').classList.add('hidden');
+    initAdmin();
+  });
+
+  // ===================== เริ่มต้น =====================
+  TOKEN = store.get();
+  if (TOKEN) loadApp().catch(() => {}); else showView('loginView');
+</script>
